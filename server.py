@@ -36,9 +36,10 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def fail(self, message, status=400):
+    def fail(self, code, status=400):
+        """Answer with an error code; index.html holds the texts."""
         self.close_connection = True
-        self.reply({"error": message}, status=status)
+        self.reply({"error": {"code": code, "detail": ""}}, status=status)
 
     def is_local(self):
         """Refuse other host names, so that a website cannot pose as this page."""
@@ -47,7 +48,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if not self.is_local():
-            return self.fail("Erişim reddedildi.", 403)
+            return self.fail("denied", 403)
         url = urlparse(self.path)
         parts = url.path.strip("/").split("/")
         if url.path == "/":
@@ -64,21 +65,21 @@ class Handler(BaseHTTPRequestHandler):
                        "text/plain; charset=utf-8",
                        filename=title.strip()[:120] + Path(parts[2]).suffix)
         else:
-            self.fail("Bulunamadı.", 404)
+            self.fail("not_found", 404)
 
     def do_POST(self):
         # Other websites cannot send this header to us without our consent.
         if not self.is_local() or self.headers.get("X-Transcript-Page") != "1":
-            return self.fail("Erişim reddedildi.", 403)
+            return self.fail("denied", 403)
         length = self.headers.get("Content-Length", "")
         if not length.isdecimal():
-            return self.fail("İstek boyutu eksik.", 411)
+            return self.fail("bad_request", 411)
         url = urlparse(self.path)
         parts = url.path.strip("/").split("/")
         try:
             if parts == ["api", "jobs"]:
                 if int(length) > MAX_JSON:
-                    raise JobError("İstek çok büyük.")
+                    raise JobError("bad_request")
                 body = json.loads(self.rfile.read(int(length)))
                 job = self.store.add_link(str(body.get("link", "")).strip())
                 self.reply(self.store.summary(job))
@@ -90,17 +91,17 @@ class Handler(BaseHTTPRequestHandler):
                 self.store.act(parts[2], parts[3])
                 self.reply({"ok": True})
             else:
-                self.fail("Bulunamadı.", 404)
+                self.fail("not_found", 404)
         except JobError as error:
-            self.fail(str(error))
+            self.fail(error.info["code"])
         except (ValueError, AttributeError):
-            self.fail("İstek anlaşılamadı.")
+            self.fail("bad_request")
 
     def receive_file(self, name, length):
         if not length:
-            raise JobError("Dosya boş.")
+            raise JobError("empty_file")
         if length > shutil.disk_usage(self.store.folder).free * 0.9:
-            raise JobError("Diskte yeterli boş yer yok.")
+            raise JobError("no_space")
         # Only a plain extension is taken from the client's file name.
         extension = re.search(r"\.[A-Za-z0-9]{1,8}$", name)
         folder = self.store.new_folder()
@@ -111,7 +112,7 @@ class Handler(BaseHTTPRequestHandler):
                 while length:
                     chunk = self.rfile.read(min(CHUNK, length))
                     if not chunk:
-                        raise JobError("Dosya aktarımı yarıda kesildi.")
+                        raise JobError("upload_failed")
                     out.write(chunk)
                     length -= len(chunk)
         except (OSError, JobError):

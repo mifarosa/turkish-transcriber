@@ -30,6 +30,9 @@ You can follow the text live, pause, stop and continue a job, and download the
 result as TXT or SRT. Earlier transcripts stay in the list on the left. A job that
 was interrupted continues where it stopped when the server starts again.
 
+The page is available in Turkish, English and Chinese, with a light and a dark theme.
+Speech recognition itself is set to Turkish.
+
 Only download content that you are allowed to use.
 
 ### Command line

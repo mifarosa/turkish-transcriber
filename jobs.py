@@ -23,7 +23,11 @@ PAUSED, STOPPED, FAILED, DONE = "paused", "stopped", "failed", "done"
 
 
 class JobError(Exception):
-    """A failure with a message for the user."""
+    """A failure for the user: a code that the page translates, and a raw detail."""
+
+    def __init__(self, code, detail=""):
+        super().__init__(code)
+        self.info = {"code": code, "detail": detail}
 
 
 def read_json(path):
@@ -55,7 +59,7 @@ def probe_duration(path):
     try:
         return float(result.stdout)
     except ValueError:
-        raise JobError("Dosyanın süresi okunamadı.") from None
+        raise JobError("no_duration") from None
 
 
 class JobStore:
@@ -113,7 +117,7 @@ class JobStore:
     def add_link(self, link):
         parts = urlparse(link)
         if parts.scheme not in ("http", "https") or not parts.hostname:
-            raise JobError("Geçerli bir link gir (http:// ya da https:// ile başlamalı).")
+            raise JobError("bad_link")
         return self.add(self.new_folder(), link, {"link": link})
 
     def act(self, job_id, action):
@@ -130,14 +134,14 @@ class JobStore:
             elif action == "retry" and state in (STOPPED, FAILED):
                 self._update(job, state=QUEUED, error=None)
             else:
-                raise JobError("Bu işlem şu anda yapılamıyor.")
+                raise JobError("not_now")
 
     def _suspend(self, job, suspended):
         status = self._transcriber(job)
         if not status:
-            raise JobError("Model yükleniyor, birkaç saniye sonra tekrar dene.")
+            raise JobError("model_loading")
         if not set_suspended(status["pid"], status["started"], suspended):
-            raise JobError("Çeviri duraklatılamadı ya da sürdürülemedi.")
+            raise JobError("suspend_failed")
         self._update(job, state=PAUSED if suspended else RUNNING)
 
     # --- Processes ---
@@ -190,14 +194,14 @@ class JobStore:
             try:
                 self._process(job)
             except JobError as error:
-                self._fail(job, str(error))
+                self._fail(job, error.info)
             except Exception as error:  # One broken job must not stop the queue.
-                self._fail(job, f"Beklenmeyen hata: {error}")
+                self._fail(job, {"code": "unexpected", "detail": str(error)})
 
-    def _fail(self, job, message):
+    def _fail(self, job, error):
         with self.changed:
             if job["state"] != STOPPED:
-                self._update(job, state=FAILED, error=message)
+                self._update(job, state=FAILED, error=error)
 
     def _process(self, job):
         folder = self.path(job)
@@ -221,8 +225,7 @@ class JobStore:
             if complete and code in (0, None):
                 self._update(job, state=DONE)
             else:
-                detail = lines[-1] if lines else "işlem beklenmedik şekilde kapandı"
-                self._fail(job, f"Çeviri tamamlanamadı: {detail}")
+                self._fail(job, {"code": "incomplete", "detail": lines[-1] if lines else ""})
 
     def _fetch(self, job):
         """Get the media of a job and keep only its 16 kHz mono audio."""
@@ -237,7 +240,7 @@ class JobStore:
             self._update(job, title=title)
         files = [f for f in download.iterdir() if f.suffix != ".part"]
         if not files:
-            raise JobError("İndirilen dosya bulunamadı.")
+            raise JobError("no_download")
 
         temporary = folder / "audio.tmp.flac"
         code, lines = self._run(job, [
@@ -246,7 +249,7 @@ class JobStore:
         if code is None or job["state"] == STOPPED:
             return
         if code:
-            raise JobError("Dosyada ses bulunamadı ya da dosya açılamadı.")
+            raise JobError("no_audio")
         temporary.replace(folder / "audio.flac")
         self._update(job, audio="audio.flac", duration=probe_duration(folder / "audio.flac"))
         # Only our own copy is removed, never the file the user picked.
@@ -269,7 +272,7 @@ class JobStore:
             return None
         if code:
             errors = [line for line in lines if line.startswith("ERROR")] or lines[-1:]
-            raise JobError(f"Link indirilemedi: {errors[-1] if errors else 'bilinmeyen hata'}")
+            raise JobError("link_failed", errors[-1] if errors else "")
         titles = [line[len(marker):].strip() for line in lines if line.startswith(marker)]
         return titles[0] if titles and titles[0] else link
 
@@ -296,4 +299,4 @@ class JobStore:
 
 
 def safe_title(name):
-    return re.sub(r"\s+", " ", Path(name).stem).strip()[:200] or "Adsız dosya"
+    return re.sub(r"\s+", " ", Path(name).stem).strip()[:200] or "media"
