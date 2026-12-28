@@ -1,135 +1,123 @@
-"""Local web page that follows a running transcription and can pause it."""
+"""Local web page to add, follow and pause transcriptions."""
 
 import argparse
 import json
+import re
+import shutil
 import threading
-import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
-from process_control import is_alive, set_suspended
+from jobs import RESULTS, ROOT, JobError, JobStore, safe_title
 
-ROOT = Path(__file__).resolve().parent
-OUTPUT = ROOT / "output"
-DOWNLOADS = ("transkript.txt", "transkript.srt")
-# With no new segment for this long, the page warns that the job may have stopped.
-STALL_SECONDS = 300
-PAUSE_LOCK = threading.Lock()
+CHUNK = 1 << 20
+MAX_JSON = 64 * 1024
 
 
-def read_segments():
-    try:
-        lines = (OUTPUT / "segments.jsonl").read_text(encoding="utf-8").split("\n")
-    except FileNotFoundError:
-        return []
-    # The text after the last newline is a record that is still being written.
-    return [json.loads(line) for line in lines[:-1] if line]
-
-
-def read_json(name):
-    try:
-        return json.loads((OUTPUT / name).read_text(encoding="utf-8"))
-    except (FileNotFoundError, json.JSONDecodeError):
-        return None
-
-
-def read_pause(job):
-    """Pause bookkeeping, kept on disk so that it survives a server restart."""
-    pause = read_json("pause.json")
-    if pause and pause["started"] == job["started"]:
-        return pause
-    return {"started": job["started"], "since": None, "resumed": 0, "total": 0}
-
-
-def set_paused(paused):
-    with PAUSE_LOCK:
-        job = read_json("status.json")
-        if not job:
-            return False
-        pause = read_pause(job)
-        # Windows counts suspensions, so never suspend the same job twice.
-        if (pause["since"] is not None) == paused:
-            return True
-        if not set_suspended(job["pid"], job["started"], paused):
-            return False
-        now = time.time()
-        if paused:
-            pause["since"] = now
-        else:
-            pause["total"] += now - pause["since"]
-            pause["since"], pause["resumed"] = None, now
-        (OUTPUT / "pause.json").write_text(json.dumps(pause), encoding="utf-8")
-        return True
-
-
-def build_status(offset):
-    job = read_json("status.json")
-    if not job:
-        return {"state": "idle", "segments": [], "total": 0}
-
-    segments = read_segments()
-    log, result = OUTPUT / "segments.jsonl", OUTPUT / "transkript.srt"
-    updated = log.stat().st_mtime if log.exists() else job["started"]
-    pause = read_pause(job)
-    now = time.time()
-    if result.exists() and result.stat().st_mtime >= max(updated, job["started"]):
-        state = "done"
-    elif not is_alive(job["pid"], job["started"]):
-        state = "stopped"
-    elif pause["since"] is not None:
-        state = "paused"
-    elif now - max(updated, job["started"], pause["resumed"]) > STALL_SECONDS:
-        state = "stalled"
-    else:
-        state = "running"
-    end = {"running": now, "stalled": now, "paused": pause["since"]}.get(state, updated)
-    return {
-        "state": state,
-        "title": job["title"],
-        "started": job["started"],
-        "duration": job["duration"],
-        "position": segments[-1]["end"] if segments else 0,
-        "elapsed": end - job["started"] - pause["total"],
-        "total": len(segments),
-        "segments": segments[offset:],
-    }
+class Server(ThreadingHTTPServer):
+    # On Windows, address reuse would let two servers run the same queue.
+    allow_reuse_address = False
 
 
 class Handler(BaseHTTPRequestHandler):
-    def reply(self, body, content_type, filename=None):
-        self.send_response(200)
+    store = None
+
+    def reply(self, body, content_type="application/json", status=200, filename=None):
+        if content_type == "application/json":
+            body = json.dumps(body).encode()
+        self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         if filename:
-            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+            self.send_header("Content-Disposition",
+                             f"attachment; filename*=UTF-8''{quote(filename, safe='')}")
         self.end_headers()
         self.wfile.write(body)
 
+    def fail(self, message, status=400):
+        self.close_connection = True
+        self.reply({"error": message}, status=status)
+
+    def is_local(self):
+        """Refuse other host names, so that a website cannot pose as this page."""
+        port = self.server.server_port
+        return self.headers.get("Host") in (f"localhost:{port}", f"127.0.0.1:{port}")
+
     def do_GET(self):
+        if not self.is_local():
+            return self.fail("Erişim reddedildi.", 403)
         url = urlparse(self.path)
-        name = url.path.lstrip("/")
-        if name == "":
+        parts = url.path.strip("/").split("/")
+        if url.path == "/":
             self.reply((ROOT / "index.html").read_bytes(), "text/html; charset=utf-8")
-        elif name == "api/status":
-            value = parse_qs(url.query).get("from", ["0"])[0]
-            status = build_status(int(value) if value.isdecimal() else 0)
-            self.reply(json.dumps(status).encode(), "application/json")
-        elif name in DOWNLOADS and (OUTPUT / name).is_file():
-            self.reply((OUTPUT / name).read_bytes(), "text/plain; charset=utf-8", name)
+        elif parts == ["api", "jobs"]:
+            self.reply(self.store.list())
+        elif len(parts) == 3 and parts[:2] == ["api", "jobs"] and parts[2] in self.store.jobs:
+            offset = parse_qs(url.query).get("from", ["0"])[0]
+            self.reply(self.store.detail(parts[2], int(offset) if offset.isdecimal() else 0))
+        elif len(parts) == 3 and parts[0] == "files" and parts[1] in self.store.jobs \
+                and parts[2] in RESULTS and (self.store.folder / parts[1] / parts[2]).is_file():
+            title = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', " ", self.store.jobs[parts[1]]["title"])
+            self.reply((self.store.folder / parts[1] / parts[2]).read_bytes(),
+                       "text/plain; charset=utf-8",
+                       filename=title.strip()[:120] + Path(parts[2]).suffix)
         else:
-            self.send_error(404)
+            self.fail("Bulunamadı.", 404)
 
     def do_POST(self):
         # Other websites cannot send this header to us without our consent.
-        if self.headers.get("X-Transcript-Page") != "1":
-            self.send_error(403)
-        elif self.path in ("/api/pause", "/api/resume"):
-            done = set_paused(self.path == "/api/pause")
-            self.reply(json.dumps({"ok": done}).encode(), "application/json")
-        else:
-            self.send_error(404)
+        if not self.is_local() or self.headers.get("X-Transcript-Page") != "1":
+            return self.fail("Erişim reddedildi.", 403)
+        length = self.headers.get("Content-Length", "")
+        if not length.isdecimal():
+            return self.fail("İstek boyutu eksik.", 411)
+        url = urlparse(self.path)
+        parts = url.path.strip("/").split("/")
+        try:
+            if parts == ["api", "jobs"]:
+                if int(length) > MAX_JSON:
+                    raise JobError("İstek çok büyük.")
+                body = json.loads(self.rfile.read(int(length)))
+                job = self.store.add_link(str(body.get("link", "")).strip())
+                self.reply(self.store.summary(job))
+            elif parts == ["api", "upload"]:
+                name = parse_qs(url.query).get("name", [""])[0]
+                job = self.receive_file(name, int(length))
+                self.reply(self.store.summary(job))
+            elif len(parts) == 4 and parts[:2] == ["api", "jobs"] and parts[2] in self.store.jobs:
+                self.store.act(parts[2], parts[3])
+                self.reply({"ok": True})
+            else:
+                self.fail("Bulunamadı.", 404)
+        except JobError as error:
+            self.fail(str(error))
+        except (ValueError, AttributeError):
+            self.fail("İstek anlaşılamadı.")
+
+    def receive_file(self, name, length):
+        if not length:
+            raise JobError("Dosya boş.")
+        if length > shutil.disk_usage(self.store.folder).free * 0.9:
+            raise JobError("Diskte yeterli boş yer yok.")
+        # Only a plain extension is taken from the client's file name.
+        extension = re.search(r"\.[A-Za-z0-9]{1,8}$", name)
+        folder = self.store.new_folder()
+        try:
+            (folder / "download").mkdir()
+            target = folder / "download" / f"media{extension.group(0) if extension else ''}"
+            with open(target, "wb") as out:
+                while length:
+                    chunk = self.rfile.read(min(CHUNK, length))
+                    if not chunk:
+                        raise JobError("Dosya aktarımı yarıda kesildi.")
+                    out.write(chunk)
+                    length -= len(chunk)
+        except (OSError, JobError):
+            shutil.rmtree(folder, ignore_errors=True)
+            raise
+        return self.store.add(folder, safe_title(name), {"file": name})
 
     def log_message(self, *args):
         pass
@@ -138,10 +126,14 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8765)
-    port = parser.parse_args().port
-    print(f"http://localhost:{port}", flush=True)
+    parser.add_argument("--jobs", type=Path, default=ROOT / "jobs", help="folder for all jobs")
+    args = parser.parse_args()
     # Bound to this computer only; not reachable from the network.
-    ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
+    server = Server(("127.0.0.1", args.port), Handler)
+    Handler.store = JobStore(args.jobs.resolve())
+    threading.Thread(target=Handler.store.work, daemon=True).start()
+    print(f"http://localhost:{args.port}", flush=True)
+    server.serve_forever()
 
 
 if __name__ == "__main__":

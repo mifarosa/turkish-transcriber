@@ -7,6 +7,7 @@ No GPU is needed. Audio is not uploaded anywhere.
 ## Setup
 
 Requires Windows, Python 3.12 and [ffmpeg](https://ffmpeg.org/) on the `PATH`.
+YouTube links also need [Node.js](https://nodejs.org/).
 
 ```powershell
 python -m venv .venv
@@ -17,40 +18,40 @@ The first run downloads the model (about 1.6 GB).
 
 ## Usage
 
-Download a podcast episode from its Apple Podcasts link:
-
-```powershell
-.\.venv\Scripts\python.exe fetch_episode.py "<Apple Podcasts link>"
-```
-
-Transcribe an audio or video file:
-
-```powershell
-# Check the quality on the first two minutes
-.\.venv\Scripts\python.exe transcribe.py audio\episode.mp3 --preview 120 --out output\preview
-
-# Transcribe everything
-.\.venv\Scripts\python.exe transcribe.py audio\episode.mp3
-
-# Continue the same file after an interruption
-.\.venv\Scripts\python.exe transcribe.py audio\episode.mp3 --resume
-```
-
-Follow the progress, pause and resume at <http://localhost:8765>:
-
 ```powershell
 .\.venv\Scripts\python.exe server.py
 ```
 
+Open <http://localhost:8765> and add an Apple Podcasts link, a link to a video
+(YouTube or another site that [yt-dlp](https://github.com/yt-dlp/yt-dlp) supports),
+or a video or audio file from your computer. Jobs run one at a time.
+
+You can follow the text live, pause, stop and continue a job, and download the
+result as TXT or SRT. Earlier transcripts stay in the list on the left. A job that
+was interrupted continues where it stopped when the server starts again.
+
+Only download content that you are allowed to use.
+
+### Command line
+
+```powershell
+# Download a podcast episode
+.\.venv\Scripts\python.exe fetch_episode.py "<Apple Podcasts link>"
+
+# Check the quality on the first two minutes, then transcribe everything
+.\.venv\Scripts\python.exe transcribe.py audio\episode.mp3 --preview 120 --out output\preview
+.\.venv\Scripts\python.exe transcribe.py audio\episode.mp3
+```
+
 ## Output
 
-Files are written to `output/`:
+Each job has its own folder in `jobs/`:
 
 | File | Content |
 |---|---|
 | `transkript.txt` | Plain text in paragraphs |
 | `transkript.srt` | Subtitles with timestamps |
 | `low_confidence.tsv` | Words the model was unsure about, for manual review |
-| `segments.jsonl` | Raw segments with word timestamps, used by `--resume` |
+| `segments.jsonl` | Raw segments with word timestamps, used to continue a job |
 
 Names and technical terms are often misheard, so review the text before you publish it.
